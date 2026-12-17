@@ -117,8 +117,10 @@ do this) or the libraries are invisible to the container even though they are
 on disk.
 
 Driver branch matters: Vulkan 1.3 needs ≥ 510. The 470 legacy branch tops out
-at 1.2 and any engine requiring 1.3 will reject the device. 570.x is the right
-target for Pascal — it is Vulkan 1.3 capable, and Pascal was dropped in 580.
+at 1.2 and any engine requiring 1.3 will reject the device. 580 is the last
+branch that supports Maxwell, Pascal and Volta (590 drops them) and keeps
+getting fixes for new kernels, so build at whatever 570/580 version the stock
+raw ships.
 
 ## Local build
 
@@ -233,8 +235,8 @@ Before touching the system it checks the raw against `uname -r` and against
 the driver version of the stock raw. On a mismatch — typically after a TrueNAS
 update — it rebuilds: the stock raw goes to `orig/nvidia.raw`, and the kernel
 headers (`/usr/src/linux-headers-truenas-production-amd64`, part of the TrueNAS
-base image) and the in-tree modules go to `kernel-local/`, which the Dockerfile
-prefers over the `.deb` URLs. The build runs on the NAS when the script sits
+base image) and the in-tree modules go into `kernel-local.tar`, which the
+Dockerfile prefers over the `.deb` URLs. The build runs on the NAS when the script sits
 in a checkout of this repo and docker with buildx works there (apps enabled):
 
 ```sh

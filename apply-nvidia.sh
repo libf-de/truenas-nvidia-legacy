@@ -46,6 +46,11 @@ if [[ $STOCK_L == NVIDIA ]]; then
   echo "WARN: $STOCK is a proprietary build, not the stock raw — driver check skipped"
   STOCK= STOCK_V=
 fi
+# The rebuild follows the stock driver version, and 580 is the last branch for
+# Maxwell/Pascal/Volta.
+if [[ -n $STOCK_V ]] && (( ${STOCK_V%%.*} >= 590 )); then
+  echo "WARN: stock driver $STOCK_V is past the 580 branch — no Maxwell/Pascal/Volta support"
+fi
 
 # Succeeds when $SRC can be installed as it is; otherwise says why not.
 src_ok() {
@@ -80,18 +85,21 @@ rebuild() {
   mkdir -p "$BUILD_DIR/orig" || return 1
   if [[ -n $STOCK ]]; then cp "$STOCK" "$BUILD_DIR/orig/nvidia.raw" || return 1; fi
   [[ -f $BUILD_DIR/orig/nvidia.raw ]] || { echo "no stock raw to build from"; return 1; }
-  rm -rf "$BUILD_DIR/kernel-local"
-  mkdir -p "$BUILD_DIR/kernel-local/headers" "$BUILD_DIR/kernel-local/modules" || return 1
-  cp -a "$HDRS" "$BUILD_DIR/kernel-local/headers/" || return 1
+  # One tarball rather than a directory: the module tree carries absolute
+  # symlinks (build -> /usr/src/...) that BuildKit fails on in a build context.
+  rm -rf "$BUILD_DIR/kernel-local" "$BUILD_DIR/kernel-local.tar"
+  local paths=("${HDRS#/}" "usr/lib/modules/$KREL") real
+  real=$(readlink -f "$HDRS")
+  # Should the headers dir be a symlink, ship what it points at as well.
+  [[ $real == "$HDRS" ]] || paths=("${real#/}" "${paths[@]}")
   # Leave out the nvidia modules a merged sysext overlays onto the tree.
-  tar -C /usr/lib/modules --exclude='nvidia*.ko*' -cf - "$KREL" \
-    | tar -C "$BUILD_DIR/kernel-local/modules" -xf - || return 1
+  tar -C / --exclude='nvidia*.ko*' -cf "$BUILD_DIR/kernel-local.tar" "${paths[@]}" || return 1
 
   local vars=(KERNEL_RELEASE="$KREL" CTK_FALLBACK=0)
   [[ -z $STOCK_V ]] || vars+=(NVIDIA_DRIVER_VERSION="$STOCK_V")
 
   if ! can_build; then
-    tar -C "$BUILD_DIR" -czf /tmp/nvidia-legacy-inputs.tar.gz orig kernel-local || return 1
+    tar -C "$BUILD_DIR" -czf /tmp/nvidia-legacy-inputs.tar.gz orig kernel-local.tar || return 1
     cat <<EOF
 cannot build here: needs Dockerfile + build.sh next to this script, and docker
 with buildx. Build inputs packed into /tmp/nvidia-legacy-inputs.tar.gz — in a

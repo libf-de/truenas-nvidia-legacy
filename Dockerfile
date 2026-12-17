@@ -23,23 +23,25 @@ RUN <<EOF
       curl ca-certificates gnupg xz-utils squashfs-tools
 EOF
 
-# Optional build input: kernel headers and in-tree modules taken straight off a
-# NAS, as kernel-local/headers/<headers dir> and kernel-local/modules/<release>.
-# TrueNAS ships the headers in its base image but only publishes the .debs for
-# some releases, so apply-nvidia.sh stages these when the running kernel has no
-# published .deb. When present they win over the URLs below. Same bracket-glob
-# trick as for orig/nvidia.raw further down.
-COPY .gitignore kernel-loca[l] /kernel-local/
+# Optional build input: kernel-local.tar, the kernel headers and in-tree modules
+# taken straight off a NAS (members usr/src/<headers dir> and
+# usr/lib/modules/<release>). TrueNAS ships the headers in its base image but
+# only publishes the .debs for some releases, so apply-nvidia.sh stages this
+# when the running kernel has no published .deb. When present it wins over the
+# URLs below. A tarball rather than a directory: the module tree carries
+# absolute symlinks (build -> /usr/src/...) that BuildKit fails to checksum in a
+# build context. Same bracket-glob trick as for orig/nvidia.raw further down.
+COPY .gitignore kernel-local.ta[r] /kernel-local/
 
-# Kernel headers: from kernel-local/, else the TrueNAS-built .deb off the
+# Kernel headers: from kernel-local.tar, else the TrueNAS-built .deb off the
 # TrueNAS download mirror. Extract the .deb into a staging dir first — it ships
 # content outside /usr/src/ that would otherwise clobber the builder image's
 # /usr/bin/ etc.
 RUN <<EOF
   mkdir -p /usr/src
-  if [ -d "/kernel-local/headers/${KERNEL_HEADERS_DIR}" ]; then
-    echo "kernel headers: kernel-local/"
-    cp -a "/kernel-local/headers/${KERNEL_HEADERS_DIR}" /usr/src/
+  if [ -f /kernel-local/kernel-local.tar ]; then
+    echo "kernel headers: kernel-local.tar"
+    tar -C / -xf /kernel-local/kernel-local.tar usr/src
   else
     curl -fSsL --retry 3 -o /tmp/headers.deb "${KERNEL_HEADERS_URL}"
     mkdir -p /tmp/headers
@@ -55,13 +57,12 @@ ENV KSRC=/usr/src/${KERNEL_HEADERS_DIR}
 # The full in-tree module set, so we can run depmod across it + our nvidia
 # modules. We don't ship the in-tree modules in the sysext (the host already has
 # them); we only need them so depmod generates a complete modules.dep /
-# modules.alias / modules.symbols. From kernel-local/, else the kernel image .deb.
+# modules.alias / modules.symbols. From kernel-local.tar, else the kernel image .deb.
 RUN <<EOF
   mkdir -p /tmp/image
-  if [ -d "/kernel-local/modules/${KERNEL_RELEASE}" ]; then
-    echo "in-tree modules: kernel-local/"
-    mkdir -p /tmp/image/usr/lib/modules
-    cp -a "/kernel-local/modules/${KERNEL_RELEASE}" /tmp/image/usr/lib/modules/
+  if [ -f /kernel-local/kernel-local.tar ]; then
+    echo "in-tree modules: kernel-local.tar"
+    tar -C /tmp/image -xf /kernel-local/kernel-local.tar "usr/lib/modules/${KERNEL_RELEASE}"
   else
     curl -fSsL --retry 3 -o /tmp/image.deb "${KERNEL_IMAGE_URL}"
     dpkg-deb -x /tmp/image.deb /tmp/image

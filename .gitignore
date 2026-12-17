@@ -1,4 +1,4 @@
 NVIDIA-Linux-*.run
 out/
 orig/
-kernel-local/
+kernel-local.tar
