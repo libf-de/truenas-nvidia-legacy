@@ -26,14 +26,23 @@ SNAP="$POOL@pre-nvidia-legacy-$(date +%Y%m%d-%H%M%S)"
 echo "== snapshot $SNAP"
 zfs snapshot "$SNAP"
 
-restore_ro() { zfs set readonly=on "$POOL" || true; }
+# Newer releases mount /usr with an explicit `-o ro`, which shows up as a
+# "temporary" readonly value and wins over the property — so flipping the
+# property alone leaves the live mount read-only. Remount as well.
+restore_ro() {
+  zfs set readonly=on "$POOL" || true
+  mount -o remount,ro /usr || true
+}
 trap restore_ro EXIT
 
 echo "== installing"
 zfs set readonly=off "$POOL"
+mount -o remount,rw /usr
+touch /usr/.nvidia-legacy-rw-test 2>/dev/null && rm -f /usr/.nvidia-legacy-rw-test || {
+  echo "/usr still read-only:"; findmnt /usr; zfs get readonly "$POOL"; exit 1; }
 [[ -f $DST.orig ]] || cp -a "$DST" "$DST.orig"   # keep the stock one, once
 cp "$SRC" "$DST"
-zfs set readonly=on "$POOL"
+restore_ro
 trap - EXIT
 
 echo "== merging + reloading"
