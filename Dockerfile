@@ -23,31 +23,53 @@ RUN <<EOF
       curl ca-certificates gnupg xz-utils squashfs-tools
 EOF
 
-# Pull the TrueNAS-built kernel headers .deb directly from the TrueNAS download mirror.
-# Extract into a staging dir first — the .deb ships content outside /usr/src/ that
-# would otherwise clobber the builder image's /usr/bin/ etc.
+# Optional build input: kernel headers and in-tree modules taken straight off a
+# NAS, as kernel-local/headers/<headers dir> and kernel-local/modules/<release>.
+# TrueNAS ships the headers in its base image but only publishes the .debs for
+# some releases, so apply-nvidia.sh stages these when the running kernel has no
+# published .deb. When present they win over the URLs below. Same bracket-glob
+# trick as for orig/nvidia.raw further down.
+COPY .gitignore kernel-loca[l] /kernel-local/
+
+# Kernel headers: from kernel-local/, else the TrueNAS-built .deb off the
+# TrueNAS download mirror. Extract the .deb into a staging dir first — it ships
+# content outside /usr/src/ that would otherwise clobber the builder image's
+# /usr/bin/ etc.
 RUN <<EOF
-  curl -fSsL --retry 3 -o /tmp/headers.deb "${KERNEL_HEADERS_URL}"
-  mkdir -p /tmp/headers /usr/src
-  dpkg-deb -x /tmp/headers.deb /tmp/headers
-  cp -a "/tmp/headers/usr/src/${KERNEL_HEADERS_DIR}" /usr/src/
+  mkdir -p /usr/src
+  if [ -d "/kernel-local/headers/${KERNEL_HEADERS_DIR}" ]; then
+    echo "kernel headers: kernel-local/"
+    cp -a "/kernel-local/headers/${KERNEL_HEADERS_DIR}" /usr/src/
+  else
+    curl -fSsL --retry 3 -o /tmp/headers.deb "${KERNEL_HEADERS_URL}"
+    mkdir -p /tmp/headers
+    dpkg-deb -x /tmp/headers.deb /tmp/headers
+    cp -a "/tmp/headers/usr/src/${KERNEL_HEADERS_DIR}" /usr/src/
+    rm -rf /tmp/headers /tmp/headers.deb
+  fi
   test -f "/usr/src/${KERNEL_HEADERS_DIR}/Makefile"
-  rm -rf /tmp/headers /tmp/headers.deb
 EOF
 
 ENV KSRC=/usr/src/${KERNEL_HEADERS_DIR}
 
-# Pull the matching kernel image .deb so we can run depmod across the full
-# in-tree module set + our nvidia modules. We don't ship the in-tree modules
-# in the sysext (the host already has them); we only need them so depmod
-# generates a complete modules.dep / modules.alias / modules.symbols.
+# The full in-tree module set, so we can run depmod across it + our nvidia
+# modules. We don't ship the in-tree modules in the sysext (the host already has
+# them); we only need them so depmod generates a complete modules.dep /
+# modules.alias / modules.symbols. From kernel-local/, else the kernel image .deb.
 RUN <<EOF
-  curl -fSsL --retry 3 -o /tmp/image.deb "${KERNEL_IMAGE_URL}"
   mkdir -p /tmp/image
-  dpkg-deb -x /tmp/image.deb /tmp/image
+  if [ -d "/kernel-local/modules/${KERNEL_RELEASE}" ]; then
+    echo "in-tree modules: kernel-local/"
+    mkdir -p /tmp/image/usr/lib/modules
+    cp -a "/kernel-local/modules/${KERNEL_RELEASE}" /tmp/image/usr/lib/modules/
+  else
+    curl -fSsL --retry 3 -o /tmp/image.deb "${KERNEL_IMAGE_URL}"
+    dpkg-deb -x /tmp/image.deb /tmp/image
+    rm /tmp/image.deb
+  fi
   test -d "/tmp/image/lib/modules/${KERNEL_RELEASE}" \
     || test -d "/tmp/image/usr/lib/modules/${KERNEL_RELEASE}"
-  rm /tmp/image.deb
+  rm -rf /kernel-local
 EOF
 
 WORKDIR /build

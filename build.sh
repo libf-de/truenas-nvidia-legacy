@@ -36,8 +36,17 @@ ERR
   echo "==> orig/nvidia.raw absent — using the NVIDIA-repo fallback for the container toolkit"
 fi
 
+# Anything set in the environment overrides the Dockerfile default — this is how
+# apply-nvidia.sh retargets the build at the running kernel and stock driver.
+BUILD_ARGS=(--build-arg "CTK_FALLBACK=${CTK_FALLBACK}")
+for v in NVIDIA_DRIVER_VERSION KERNEL_RELEASE KERNEL_HEADERS_DIR KERNEL_HEADERS_URL KERNEL_IMAGE_URL; do
+  if [[ -n "${!v:-}" ]]; then
+    BUILD_ARGS+=(--build-arg "${v}=${!v}")
+  fi
+done
+
 echo "==> Building docker image"
-docker build --build-arg "CTK_FALLBACK=${CTK_FALLBACK}" -t tn-nvidia-legacy-builder .
+docker build "${BUILD_ARGS[@]}" -t tn-nvidia-legacy-builder .
 
 mkdir -p out
 echo "==> Extracting nvidia.raw"
@@ -54,8 +63,10 @@ cat <<'EOF'
   POOL=$(zfs list -H -o name | awk '/\/usr$/{print; exit}')
   systemd-sysext unmerge
   zfs set readonly=off "$POOL"
+  mount -o remount,rw /usr
   cp /tmp/nvidia.raw /usr/share/truenas/sysext-extensions/nvidia.raw
   zfs set readonly=on "$POOL"
+  mount -o remount,ro /usr
   systemd-sysext merge
   ldconfig
   systemctl daemon-reload

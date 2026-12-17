@@ -189,13 +189,16 @@ the job takes the fallback path above and says so in the job summary.
 Override the inputs to retarget a different TrueNAS version: bump
 `kernel_release` and `kernel_headers_url` together (the URL is published
 per-TrueNAS-release at `https://download.truenas.com/TrueNAS-SCALE-<train>/<version>/packages/`).
-The kernel only changes on minor TrueNAS releases, so the `25.10.0` headers
-deb is reused across the 25.10.x point releases that share kernel 6.12.33.
+Point releases do bump the kernel (25.10.8 runs 6.12.113), and the debs are
+not published for every release — for those, build on the NAS via
+`apply-nvidia.sh` (below), which takes the headers off the box instead.
 
 ## Installing on TrueNAS
 
 `/usr` lives on a read-only ZFS dataset; the install flips it off, drops the
-file in, and flips it back. **TrueNAS upgrades will overwrite this file** —
+file in, and flips it back. Newer releases also mount it `-o ro`, which wins
+over the property, so remount it too (`mount -o remount,rw /usr`, and back to
+`ro` afterwards). **TrueNAS upgrades will overwrite this file** —
 re-copy after each upgrade, or script it via a post-init task.
 
 ```sh
@@ -203,9 +206,12 @@ scp out/nvidia.raw root@truenas.local:/tmp/nvidia.raw
 
 # on the NAS:
 POOL=$(zfs list -H -o name | awk '/\/usr$/{print; exit}')
+systemd-sysext unmerge
 zfs set readonly=off "$POOL"
+mount -o remount,rw /usr
 cp /tmp/nvidia.raw /usr/share/truenas/sysext-extensions/nvidia.raw
 zfs set readonly=on "$POOL"
+mount -o remount,ro /usr
 
 systemd-sysext merge
 ldconfig                          # rebuild /etc/ld.so.cache so the new SONAMEs are found
@@ -222,6 +228,23 @@ loaded, device nodes present, ICD manifest found, GL libraries in the ldcache):
 scp apply-nvidia.sh out/nvidia.raw root@truenas.local:/tmp/
 ssh root@truenas.local '/tmp/apply-nvidia.sh /tmp/nvidia.raw'
 ```
+
+Before touching the system it checks the raw against `uname -r` and against
+the driver version of the stock raw. On a mismatch — typically after a TrueNAS
+update — it rebuilds: the stock raw goes to `orig/nvidia.raw`, and the kernel
+headers (`/usr/src/linux-headers-truenas-production-amd64`, part of the TrueNAS
+base image) and the in-tree modules go to `kernel-local/`, which the Dockerfile
+prefers over the `.deb` URLs. The build runs on the NAS when the script sits
+in a checkout of this repo and docker with buildx works there (apps enabled):
+
+```sh
+# on the NAS, e.g. in a dataset on the apps pool:
+git clone https://github.com/libf-de/truenas-nvidia-legacy && cd truenas-nvidia-legacy
+./apply-nvidia.sh            # builds out/nvidia.raw if needed, then installs it
+```
+
+Otherwise it packs the inputs into `/tmp/nvidia-legacy-inputs.tar.gz`, prints
+the `build.sh` invocation for another machine, and leaves the system untouched.
 
 Note: if a previous sysext is already merged, run `systemd-sysext unmerge`
 *before* flipping the dataset to `readonly=off` — the overlay otherwise

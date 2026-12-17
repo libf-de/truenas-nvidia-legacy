@@ -1,16 +1,124 @@
 #!/usr/bin/env bash
 # Swap TrueNAS' shipped nvidia sysext for the proprietary-flavour build.
-# Usage: ./install-nvidia-legacy.sh /tmp/nvidia.raw
+# Usage: ./apply-nvidia.sh [/path/to/nvidia.raw]   (default: out/nvidia.raw next to this script)
+#
+# Before anything is touched, the raw is checked against the running kernel and
+# the driver version of the stock raw it replaces. On a mismatch — typically
+# right after a TrueNAS update — it is rebuilt from inputs taken off this box
+# (stock raw, kernel headers, in-tree modules), provided this script sits in a
+# checkout of the repo and docker with buildx works here. Otherwise the inputs
+# are packed up for a build elsewhere and the system is left as it is.
 set -euo pipefail
 
-SRC="${1:?usage: $0 /path/to/nvidia.raw}"
+REPO=$(cd "$(dirname "$0")" && pwd)
+SRC="${1:-$REPO/out/nvidia.raw}"
 DST=/usr/share/truenas/sysext-extensions/nvidia.raw
+HDRS=/usr/src/linux-headers-truenas-production-amd64
+KREL=$(uname -r)
 [[ $EUID -eq 0 ]] || { echo "run as root"; exit 1; }
-[[ -f $SRC ]] || { echo "no such file: $SRC"; exit 1; }
 
 POOL=$(grep -m1 '^boot-pool/ROOT/.*/usr$' <<< "$(zfs list -H -o name)")
 [[ -n $POOL ]] || { echo "could not find /usr dataset"; exit 1; }
 echo "dataset: $POOL"
+
+# The stock raw is the build input. Once installed it is kept as .orig; in a
+# fresh boot environment (i.e. right after an update) $DST is still the stock one.
+STOCK=$DST.orig
+[[ -f $STOCK ]] || STOCK=$DST
+
+MNT=$(mktemp -d)
+trap 'umount "$MNT" 2>/dev/null; rmdir "$MNT"' EXIT
+
+# Prints "<kernel release> <driver version> <license>" of the nvidia.ko in a raw.
+raw_info() {
+  mount -t squashfs -o loop,ro "$1" "$MNT" || return 1
+  local ko
+  ko=$(find "$MNT/usr/lib/modules" -name 'nvidia.ko*' 2>/dev/null | head -1)
+  [[ -z $ko ]] || echo "$(modinfo -F vermagic "$ko" | cut -d' ' -f1)" \
+                       "$(modinfo -F version "$ko")" "$(modinfo -F license "$ko")"
+  umount "$MNT"
+}
+
+read -r STOCK_K STOCK_V STOCK_L <<< "$(raw_info "$STOCK")"
+echo "kernel: $KREL, stock raw: driver ${STOCK_V:-?} for kernel ${STOCK_K:-?}"
+if [[ $STOCK_L == NVIDIA ]]; then
+  # $DST was overwritten without a .orig being kept, so it is one of ours.
+  echo "WARN: $STOCK is a proprietary build, not the stock raw — driver check skipped"
+  STOCK= STOCK_V=
+fi
+
+# Succeeds when $SRC can be installed as it is; otherwise says why not.
+src_ok() {
+  [[ -f $SRC ]] || { echo "  $SRC does not exist"; return 1; }
+  local k v l ok=0
+  read -r k v l <<< "$(raw_info "$SRC")"
+  [[ $l == NVIDIA ]] || { echo "  $SRC carries no proprietary nvidia.ko"; return 1; }
+  [[ $k == "$KREL" ]] || { echo "  its modules are built for kernel $k"; ok=1; }
+  # An old build over a newer stock raw would roll the driver userland back.
+  [[ -z $STOCK_V || $v == "$STOCK_V" ]] || { echo "  it is driver $v, the stock raw ships $STOCK_V"; ok=1; }
+  return $ok
+}
+
+# Builds in the checkout this script lives in; standalone, only stages there.
+BUILD_DIR=$REPO
+[[ -f $REPO/Dockerfile ]] || BUILD_DIR=/tmp/nvidia-legacy-build
+
+can_build() {
+  [[ -f $BUILD_DIR/Dockerfile && -x $BUILD_DIR/build.sh ]] \
+    && docker info >/dev/null 2>&1 \
+    && docker buildx version >/dev/null 2>&1   # the Dockerfile's heredocs need BuildKit
+}
+
+# Called as `rebuild || ...`, so set -e is off in here — every step checks itself.
+rebuild() {
+  echo "== staging build inputs in $BUILD_DIR"
+  # TrueNAS ships the kernel headers in its base image but only publishes the
+  # .debs for some releases, so take headers and in-tree modules off this box.
+  [[ -f $HDRS/include/config/kernel.release \
+     && $(<"$HDRS/include/config/kernel.release") == "$KREL" ]] \
+    || { echo "no kernel headers for $KREL under $HDRS"; return 1; }
+  mkdir -p "$BUILD_DIR/orig" || return 1
+  if [[ -n $STOCK ]]; then cp "$STOCK" "$BUILD_DIR/orig/nvidia.raw" || return 1; fi
+  [[ -f $BUILD_DIR/orig/nvidia.raw ]] || { echo "no stock raw to build from"; return 1; }
+  rm -rf "$BUILD_DIR/kernel-local"
+  mkdir -p "$BUILD_DIR/kernel-local/headers" "$BUILD_DIR/kernel-local/modules" || return 1
+  cp -a "$HDRS" "$BUILD_DIR/kernel-local/headers/" || return 1
+  # Leave out the nvidia modules a merged sysext overlays onto the tree.
+  tar -C /usr/lib/modules --exclude='nvidia*.ko*' -cf - "$KREL" \
+    | tar -C "$BUILD_DIR/kernel-local/modules" -xf - || return 1
+
+  local vars=(KERNEL_RELEASE="$KREL" CTK_FALLBACK=0)
+  [[ -z $STOCK_V ]] || vars+=(NVIDIA_DRIVER_VERSION="$STOCK_V")
+
+  if ! can_build; then
+    tar -C "$BUILD_DIR" -czf /tmp/nvidia-legacy-inputs.tar.gz orig kernel-local || return 1
+    cat <<EOF
+cannot build here: needs Dockerfile + build.sh next to this script, and docker
+with buildx. Build inputs packed into /tmp/nvidia-legacy-inputs.tar.gz — in a
+checkout on a machine with docker:
+
+  scp root@<nas>:/tmp/nvidia-legacy-inputs.tar.gz . && tar -xzf nvidia-legacy-inputs.tar.gz
+  ${vars[*]} ./build.sh
+
+then copy out/nvidia.raw over and re-run this script with it.
+EOF
+    return 1
+  fi
+
+  echo "== rebuilding: ${vars[*]}"
+  env "${vars[@]}" "$BUILD_DIR/build.sh" || { echo "build failed"; return 1; }
+  SRC=$BUILD_DIR/out/nvidia.raw
+}
+
+echo "== checking $SRC"
+if ! src_ok; then
+  echo "== rebuild needed"
+  rebuild || { echo "nothing changed on the system."; exit 1; }
+  src_ok || { echo "the rebuilt raw still does not match — nothing changed on the system."; exit 1; }
+fi
+rmdir "$MNT"
+trap - EXIT
+echo "using $SRC"
 
 echo "== unmerging sysexts"
 systemd-sysext unmerge
@@ -19,7 +127,7 @@ findmnt -no FSTYPE /usr | grep -qx zfs || {
 
 echo "== unloading nvidia modules"
 for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
-  lsmod | grep -q "^$m " && rmmod "$m"
+  if lsmod | grep -q "^$m "; then rmmod "$m"; fi
 done
 
 SNAP="$POOL@pre-nvidia-legacy-$(date +%Y%m%d-%H%M%S)"
@@ -54,7 +162,11 @@ systemctl daemon-reload        # pick up nvidia-legacy-modules.service
 # only takes effect on the next boot — start it by hand now.
 echo "== loading modules + creating device nodes"
 systemctl start nvidia-legacy-modules.service || {
-  echo "unit failed:"; systemctl status --no-pager -l nvidia-legacy-modules.service; exit 1; }
+  echo "unit failed:"; systemctl status --no-pager -l nvidia-legacy-modules.service
+  # nvidia-modprobe fails silently; modprobe and the kernel log say why.
+  echo "-- modprobe -v nvidia"; modprobe -v nvidia || true
+  echo "-- kernel log"; dmesg | grep -i -e nvrm -e nvidia | tail -n 15 || true
+  exit 1; }
 
 nvidia-smi
 
